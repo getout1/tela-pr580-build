@@ -1,0 +1,121 @@
+name: PR580 Windows CUDA 13.4 SM86
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/windows.yml']
+permissions:
+  contents: read
+concurrency:
+  group: pr580-windows-build
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - name: Check out exact public PR source
+        uses: actions/checkout@v4
+        with:
+          repository: ahmetdotsh/tela
+          ref: 06d1c8d35ee256718b0c92b1dc66e11b42c61dee
+          persist-credentials: false
+          path: tela
+      - name: Setup MSVC 2022
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Install CUDA 13.4 Toolkit (upstream release configuration)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = "$env:RUNNER_TEMP\cuda_cu134_windows_network.exe"
+          curl.exe -fSL --retry 3 'https://developer.download.nvidia.com/compute/cuda/13.4.3/network_installers/cuda_13.4.3_windows_x86_64_network.exe' -o $installer
+          if ($LASTEXITCODE -ne 0) { throw 'CUDA download failed' }
+          $p = Start-Process -FilePath $installer -ArgumentList '-s nvcc_13.4 crt_13.4 nvvm_13.4 cudart_13.4 cublas_13.4 cublas_dev_13.4 nvml_dev_13.4' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA install exit $($p.ExitCode)" }
+          $cuda = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4'
+          if (!(Test-Path "$cuda\bin\nvcc.exe")) { throw 'nvcc missing' }
+          & "$cuda\bin\nvcc.exe" --version
+          "CUDA_PATH=$cuda" >> $env:GITHUB_ENV
+          "CUDA_PATH_V13_4=$cuda" >> $env:GITHUB_ENV
+          "CUDACXX=$cuda\bin\nvcc.exe" >> $env:GITHUB_ENV
+          "$cuda\bin" >> $env:GITHUB_PATH
+          "$cuda\bin\x64" >> $env:GITHUB_PATH
+      - name: Install FFmpeg for CPU tests
+        shell: pwsh
+        run: |
+          choco install ffmpeg --no-progress --yes
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg install failed' }
+      - name: Build CodecOPSD gazer from upstream patched FFmpeg script
+        working-directory: tela
+        shell: pwsh
+        env:
+          MSYSTEM: MSYS
+          MSYS2_PATH_TYPE: inherit
+          CHERE_INVOKING: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $prefix = ($env:RUNNER_TEMP -replace '\\','/') + '/codec_gazer'
+          & C:\msys64\usr\bin\bash.exe -lc "set -euo pipefail; (command -v make >/dev/null && command -v patch >/dev/null) || pacman -Sy --noconfirm --needed make patch; scripts/build_codec_gazer.sh '$prefix'"
+          if ($LASTEXITCODE -ne 0) { throw 'Codec gazer build failed' }
+      - name: Configure and build native Windows SM86
+        working-directory: tela
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_CUDA_ARCHITECTURES=86 -DTELA_TESTS=ON -DTELA_ROOFLINE_BENCH=OFF -DTELA_WARNINGS_AS_ERRORS=ON "-DTELA_CODEC_GAZER_ROOT=$env:RUNNER_TEMP/codec_gazer"
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
+          cmake --build build --parallel 4 --target tela tela_w4a4 tela-cli test_h3_av_latent test_latent_upscaler_cpu test_engine_failfast_guards test_engine_serve test_serve_routes_model_and_virtual_clock
+          if ($LASTEXITCODE -ne 0) { throw 'Compilation failed' }
+      - name: Test PR-specific CPU paths
+        working-directory: tela
+        shell: pwsh
+        run: |
+          $env:Path = "$env:RUNNER_TEMP\codec_gazer\bin;$env:Path"
+          $env:H3_REQUIRE_CODEC_GAZER = '1'
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^(h3_av_latent|latent_upscaler_cpu|engine_failfast_guards|engine_serve|serve_routes_model_and_virtual_clock)$'
+          if ($LASTEXITCODE -ne 0) { throw 'PR-focused CPU tests failed' }
+      - name: Package Windows portable test engine
+        working-directory: tela
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake --install build --prefix stage
+          if ($LASTEXITCODE -ne 0) { throw 'Install failed' }
+          $dllDir = "$env:CUDA_PATH\bin\x64"
+          Copy-Item "$dllDir\cudart64_13.dll", "$dllDir\cublasLt64_13.dll" stage\bin\
+          $cgDlls = Get-ChildItem "$env:RUNNER_TEMP\codec_gazer\bin\*" -Include 'avformat-*.dll','avcodec-*.dll','avutil-*.dll' -File
+          if ($cgDlls.Count -lt 3) { throw 'Codec gazer DLLs missing' }
+          Copy-Item $cgDlls.FullName stage\bin\
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.txt, native\third_party\ffmpeg_gazer\LICENSE.LGPL-2.1 stage\
+          $helpOut = (& .\stage\bin\tela.exe --help 2>&1 | Out-String)
+          $renderHelp = (& .\stage\bin\tela.exe render --help 2>&1 | Out-String)
+          $allHelp = $helpOut + $renderHelp
+          if ($allHelp -notmatch 'usage:' -or $allHelp -notmatch '--save-latent' -or $allHelp -notmatch '--canvas') { throw 'PR580 CLI flags not found' }
+          $doctorJson = (& .\stage\bin\tela.exe doctor --json 2>$null | Out-String)
+          $global:LASTEXITCODE = 0
+          if ($doctorJson -notmatch '"codec_gazer"\s*:\s*true' -or $doctorJson -notmatch '"cuda_toolkit"\s*:\s*"13.4"') { throw "Unexpected doctor result: $doctorJson" }
+          $allHelp | Set-Content stage\PR580-help.txt
+          $doctorJson | Set-Content stage\PR580-doctor-no-GPU.json
+          @"
+          EXPERIMENTAL TEST BUILD, NOT AN OFFICIAL RELEASE.
+          Source: https://github.com/ahmetdotsh/tela/commit/06d1c8d35ee256718b0c92b1dc66e11b42c61dee
+          PR: https://github.com/sfumato-ai/tela/pull/580
+          Windows x64, CUDA 13.4, SM86 only. CPU tests only; no RTX3060 GPU inference tested in CI.
+          Extract separately; reuse existing compatible model files and FFmpeg/ffprobe from your authorized installation.
+          Do not overwrite a production Tela installation. License and third-party notices included.
+          "@ | Set-Content stage\PR580-README.txt
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path stage\* -DestinationPath dist\tela-pr580-06d1c8d-windows-x64-cu134-sm86.zip -CompressionLevel Optimal -Force
+          $hash = (Get-FileHash dist\*.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  tela-pr580-06d1c8d-windows-x64-cu134-sm86.zip" | Set-Content dist\SHA256SUMS.txt
+          Get-Content dist\SHA256SUMS.txt
+      - name: Upload experimental package
+        uses: actions/upload-artifact@v4
+        with:
+          name: tela-pr580-windows-x64-cu134-sm86
+          path: tela/dist/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
