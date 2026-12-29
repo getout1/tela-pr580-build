@@ -59,6 +59,19 @@ jobs:
           $prefix = ($env:RUNNER_TEMP -replace '\\','/') + '/codec_gazer'
           & C:\msys64\usr\bin\bash.exe -lc "set -euo pipefail; (command -v make >/dev/null && command -v patch >/dev/null) || pacman -Sy --noconfirm --needed make patch; scripts/build_codec_gazer.sh '$prefix'"
           if ($LASTEXITCODE -ne 0) { throw 'Codec gazer build failed' }
+      - name: MSVC test-only string comparison compatibility
+        working-directory: tela
+        shell: pwsh
+        run: |
+          $p = 'native/tests/cpu/serve/engine_serve.cpp'
+          $old = 'if (j["status"] == want) return j;'
+          $new = 'if (j["status"] == std::string(want)) return j;'
+          $src = Get-Content -LiteralPath $p -Raw
+          if ([regex]::Matches($src, [regex]::Escape($old)).Count -ne 1) { throw 'Unexpected source; refusing to patch' }
+          [System.IO.File]::WriteAllText((Resolve-Path $p), $src.Replace($old, $new), [System.Text.UTF8Encoding]::new($false))
+          git diff --check
+          if ($LASTEXITCODE -ne 0) { throw 'Patch check failed' }
+          git diff -- $p
       - name: Configure and build native Windows SM86
         working-directory: tela
         shell: pwsh
@@ -102,7 +115,7 @@ jobs:
           EXPERIMENTAL TEST BUILD, NOT AN OFFICIAL RELEASE.
           Source: https://github.com/ahmetdotsh/tela/commit/06d1c8d35ee256718b0c92b1dc66e11b42c61dee
           PR: https://github.com/sfumato-ai/tela/pull/580
-          Windows x64, CUDA 13.4, SM86 only. CPU tests only; no RTX3060 GPU inference tested in CI.
+          Windows x64, CUDA 13.4, SM86 only. MSVC test-only std::string conversion; engine source unchanged. CPU tests only; no RTX3060 GPU inference tested in CI.
           Extract separately; reuse existing compatible model files and FFmpeg/ffprobe from your authorized installation.
           Do not overwrite a production Tela installation. License and third-party notices included.
           "@ | Set-Content stage\PR580-README.txt
